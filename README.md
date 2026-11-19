@@ -19,15 +19,17 @@ conflicts with containerd's resource isolation. Void solves this cleanly:
 - **OpenRC as the service manager** — both cloud-init and k3s expect an
   OpenRC/SysV-compatible service interface (`rc-service`, `rc-update`, init
   scripts in `/etc/init.d/`). This image runs OpenRC for all service management;
-  runit is kept as PID 1 purely for its boot stage handling and process
-  supervision, but it supervises only one thing: the OpenRC service itself
+  runit is kept as PID 1 for its boot stage handling and process supervision,
+  and it only supervises the processes that must never be left unowned: the
+  OpenRC driver, sshd and netguard
 - **Reproducible image** — OCI requires uploading a custom image; without a build
   script, every new cluster node would need manual setup
 
 ## Init architecture
 
-runit is Void's native PID 1. It supervises exactly two services: the OpenRC
-driver, and sshd (which must never daemonize — see the note below):
+runit is Void's native PID 1. It supervises three services: the OpenRC
+driver, sshd (which must never daemonize — see the note below), and netguard
+(which repairs the address and the default route — see the network section):
 
 ```
 runit (PID 1)
@@ -37,7 +39,8 @@ runit (PID 1)
                │    ├─ openrc sysinit  →  devfs, dmesg, sysfs
                │    ├─ openrc boot     →  dhcpcd, cloud-init chain, chronyd
                │    └─ openrc default  →  rsyslogd, k3s (when installed)
-               └─ sshd (foreground, respawned, logs via vlogger)
+               ├─ sshd (foreground, respawned, logs via vlogger)
+               └─ netguard (repairs address + default route, every 20s)
   stage 3 — openrc shutdown → system halt
 ```
 
@@ -310,6 +313,69 @@ chain hangs on first boot.
 `sshd` also runs in the boot runlevel, so SSH becomes available as soon as the
 network is up — no need to wait for the cloud-init chain to finish.
 
+## Network: address and default route (netguard)
+
+OCI hands out a **24h DHCP lease**. dhcpcd renews at T1 — 12h after the grant —
+and when that renewal fails it drops **both** the address and the default route.
+The node does not die: it keeps running, keeps writing to disk, and becomes
+unreachable (no ICMP, no SSH, no API) until someone resets it from the
+hypervisor. Measured on a control-plane node on 18/nov/2026: the route died 19
+seconds after the failed renewal and the machine sat isolated for 36 hours while
+alive the whole time. The kernel log has zero events in that window — a node
+that lost the network leaves no trace, which is what makes it look dead.
+
+`nooption classless_static_routes` (see `files/dhcpcd.conf`) fixes *routing* at
+boot but does nothing about the address expiring. The image therefore ships a
+runit service, `netguard` (`files/netguard`), which:
+
+- reads the **authoritative** address from the OCI instance metadata
+  (`169.254.169.254/opc/v2/vnics`: `privateIp`, `subnetCidrBlock`,
+  `virtualRouterIp`, `macAddr`)
+- picks the interface by **matching the MAC**, never by assuming `eth0`
+- re-adds link, address and default route every 20s if anything is missing
+- writes resolv.conf only when it has no `nameserver` left
+- pins the address into `/etc/dhcpcd.conf` as a `static` profile (guarded by a
+  `# >>> netguard` marker) so the **next boot** starts static: no lease, no
+  renewal, and the failure mode above cannot happen again
+
+Nothing is hard-coded — the image ships no IP, subnet or MAC. IMDS is the source
+of truth whenever it answers; if it does not (other clouds, or before the link
+is up) netguard falls back to whatever dhcpcd configured, and then to the last
+values it stored in `/var/lib/netguard/net.conf`.
+
+One detail worth knowing: **IMDS is shadowed on k8s nodes**. Every pod veth adds
+a `169.254.0.0/16` route that steals metadata traffic (`ip route get
+169.254.169.254` points at a `veth`, and both `ping` and `curl` time out). A /32
+host route wins on prefix length, so netguard pins `169.254.169.254/32` on the
+primary interface before probing. Do the same before debugging IMDS by hand:
+
+```sh
+sudo ip route add 169.254.169.254/32 dev eth0
+curl -s -H 'Authorization: Bearer Oracle' http://169.254.169.254/opc/v2/vnics/
+```
+
+netguard never restarts dhcpcd. Restarting a daemon whose supervisor already
+lost track of it (see the `kex_exchange_identification` note above) is the one
+move that can strand a node; adding an address and a route is idempotent.
+
+### Migrating a running instance (images built before netguard)
+
+Images built before this change have no `/etc/sv/netguard`. Copy the run script
+in and enable it — on OCI the metadata source answers, so the static pin happens
+by itself:
+
+```sh
+sudo mkdir -p /etc/sv/netguard /var/lib/netguard
+sudo install -m 755 netguard /etc/sv/netguard/run
+sudo ln -sfn /etc/sv/netguard /etc/runit/runsvdir/default/netguard
+sudo ln -sfn /etc/sv/netguard /var/service/netguard     # current run, no reboot
+sleep 25 && sudo sv status netguard                     # expect: run: netguard
+ip -4 addr show dev eth0 | grep inet                    # no "dynamic" once pinned
+```
+
+The `# >>> netguard` block lands in `/etc/dhcpcd.conf` on the first cycle; the
+static profile applies on the next dhcpcd start, not immediately (by design).
+
 ## Configuration files
 
 | File | Destination |
@@ -320,6 +386,7 @@ network is up — no need to wait for the cloud-init chain to finish.
 | `files/sshd_config` | `/etc/ssh/sshd_config` (includes `sshd_config.d/`) |
 | *(generated)* | `/etc/ssh/sshd_config.d/00-void-oci.conf` (`PasswordAuthentication yes`) |
 | `files/dhcpcd` | `/etc/init.d/dhcpcd` |
+| `files/netguard` | `/etc/sv/netguard/run` (runit, enabled by default) |
 | `files/sudoers-void` | `/etc/sudoers.d/void` |
 
 ## Oracle Cloud Agent

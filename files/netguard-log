@@ -1,0 +1,3 @@
+#!/bin/sh
+# netguard output -> syslog (daemon facility), same convention as sshd/dhcpcd
+exec vlogger -t netguard -p daemon

@@ -1,0 +1,165 @@
+#!/bin/sh
+exec 2>&1
+# netguard — keeps the primary interface address and the default route alive.
+#
+# Why this exists
+#   OCI hands out a 24h DHCP lease. dhcpcd renews at T1 (12h after the grant).
+#   When that renewal fails, dhcpcd drops BOTH the address and the default
+#   route: the node stays alive, keeps logging, and becomes unreachable (no
+#   ICMP, no SSH, no API). A k3s control-plane node then needs a hypervisor
+#   reset to come back. Measured on 18/nov/2026: the route died 19s after the
+#   failed renewal and the node sat isolated for 36h, alive the whole time.
+#
+# What it does
+#   Every NETGUARD_INTERVAL seconds it re-adds whatever is missing — link, the
+#   IPv4 address, the default route — and pins the address as a dhcpcd static
+#   profile so the next boot does not depend on a lease at all.
+#
+# Nothing is hard-coded
+#   The authoritative source is the OCI instance metadata service
+#   (169.254.169.254/opc/v2/vnics): the private IP is fixed on the VNIC and
+#   cannot change behind our back. The interface is chosen by matching the
+#   MAC reported by IMDS, never by assuming eth0. When IMDS is unreachable
+#   (non-OCI cloud, or before the link is up) it falls back to whatever dhcpcd
+#   configured, then to the last values it stored on disk.
+#
+#   IMDS is shadowed on k8s nodes: every pod veth adds a 169.254.0.0/16 route
+#   that steals the metadata traffic. A /32 host route wins on prefix length,
+#   so the loop pins one on the primary interface first.
+#
+# It never restarts dhcpcd
+#   Restarting the daemon is the one move that can strand the node: if the new
+#   config does not apply there is no supervisor left to fall back on (the
+#   image runs dhcpcd under OpenRC, which loses the PID when the daemon
+#   daemonizes). Adding an address and a route is idempotent and safe.
+
+STATE_DIR=/var/lib/netguard
+STATE="$STATE_DIR/net.conf"
+DHCPCD_CONF=/etc/dhcpcd.conf
+IMDS_URL=http://169.254.169.254/opc/v2/vnics/
+IMDS_ROUTE=169.254.169.254/32
+DEFAULT_DEV=eth0
+FALLBACK_DNS="1.1.1.1 8.8.8.8"
+INTERVAL="${NETGUARD_INTERVAL:-20}"
+PIN="${NETGUARD_PIN:-1}"
+
+log() { echo "netguard: $*"; }
+
+mkdir -p "$STATE_DIR" 2>/dev/null
+
+# Interface whose MAC matches the VNIC IMDS reported ($1 = mac address)
+dev_by_mac() {
+    for d in /sys/class/net/*; do
+        [ "$(cat "$d/address" 2>/dev/null)" = "$1" ] && basename "$d" && return 0
+    done
+    return 1
+}
+
+# Fill IMDS_IP / IMDS_PREFIX / IMDS_GW / IMDS_MAC. Fails if IMDS is silent.
+imds_probe() {
+    body=$(curl -s --max-time 3 --connect-timeout 2 \
+        -H "Authorization: Bearer Oracle" "$IMDS_URL" 2>/dev/null) || return 1
+    [ -n "$body" ] || return 1
+    # Keys are matched with the leading quote so ipv6SubnetCidrBlock /
+    # ipv6VirtualRouterIp cannot satisfy the queries.
+    IMDS_IP=$(printf '%s' "$body" | sed -n 's/.*"privateIp": *"\([^"]*\)".*/\1/p' | head -1)
+    cidr=$(printf '%s' "$body"    | sed -n 's/.*"subnetCidrBlock": *"\([^"]*\)".*/\1/p' | head -1)
+    IMDS_GW=$(printf '%s' "$body" | sed -n 's/.*"virtualRouterIp": *"\([^"]*\)".*/\1/p' | head -1)
+    IMDS_MAC=$(printf '%s' "$body" | sed -n 's/.*"macAddr": *"\([^"]*\)".*/\1/p' | head -1)
+    IMDS_PREFIX=${cidr##*/}
+    [ -n "$IMDS_IP" ] && [ -n "$IMDS_GW" ] && [ -n "$IMDS_PREFIX" ]
+}
+
+# Live values configured by dhcpcd (fallback when IMDS is unreachable)
+live_probe() {
+    for d in "$DEFAULT_DEV" $(ls /sys/class/net | grep -v '^lo$'); do
+        a=$(ip -4 addr show dev "$d" 2>/dev/null | awk '/inet /{print $2; exit}')
+        [ -n "$a" ] || continue
+        LIVE_IP=${a%/*}; LIVE_PREFIX=${a#*/}; DEV=$d
+        LIVE_GW=$(ip -4 route show default dev "$d" 2>/dev/null | awk '{print $3; exit}')
+        return 0
+    done
+    return 1
+}
+
+dns_list() {
+    ns=$(awk '/^nameserver/{print $2}' /etc/resolv.conf 2>/dev/null | head -2 | tr '\n' ' ')
+    echo "${ns% }" | grep -q . && echo "${ns% }" || echo "$FALLBACK_DNS"
+}
+
+save_state() {
+    printf 'IP=%s\nPREFIX=%s\nGW=%s\nDEV=%s\nSRC=%s\n' \
+        "$IP" "$PREFIX" "$GW" "$DEV" "$SRC" > "$STATE.tmp" 2>/dev/null &&
+        mv "$STATE.tmp" "$STATE" 2>/dev/null
+}
+
+# Pin the address into dhcpcd.conf so the next boot starts static: no lease,
+# no renewal, and the failure mode above becomes structurally impossible.
+pin_dhcpcd() {
+    [ "$PIN" = "1" ] || return 0
+    [ "$SRC" = "imds" ] || return 0          # only trust the metadata source
+    [ -w "$DHCPCD_CONF" ] || return 0
+    block="# >>> netguard: static profile (generated from IMDS — do not edit)
+interface $DEV
+static ip_address=$IP/$PREFIX
+static routers=$GW
+static domain_name_servers=$(dns_list)
+# <<< netguard"
+    [ "$(sed -n '/^# >>> netguard/,/^# <<< netguard/p' "$DHCPCD_CONF")" = "$block" ] && return 0
+    tmp=$(mktemp) || return 0
+    sed '/^# >>> netguard/,/^# <<< netguard/d' "$DHCPCD_CONF" > "$tmp" 2>/dev/null
+    printf '%s\n' "$block" >> "$tmp"
+    cat "$tmp" > "$DHCPCD_CONF" && log "static profile written to $DHCPCD_CONF (takes effect on next dhcpcd start)"
+    rm -f "$tmp"
+}
+
+cycle() {
+    # 1. Resolve the intended values: IMDS -> live -> last known state
+    IMDS_IP=""; SRC=""
+    [ -n "$DEV" ] || DEV="$DEFAULT_DEV"
+    if ip link show "$DEV" >/dev/null 2>&1; then
+        # /32 wins over the pod veth 169.254.0.0/16 routes, otherwise IMDS is
+        # unreachable on any node that runs k8s
+        ip route replace "$IMDS_ROUTE" dev "$DEV" 2>/dev/null
+    fi
+    if imds_probe; then
+        DEV=$(dev_by_mac "$IMDS_MAC" 2>/dev/null) || DEV="$DEFAULT_DEV"
+        IP=$IMDS_IP; PREFIX=$IMDS_PREFIX; GW=$IMDS_GW; SRC=imds
+    elif live_probe; then
+        IP=$LIVE_IP; PREFIX=$LIVE_PREFIX; GW=${LIVE_GW:-$GW}; SRC=live
+    elif [ -r "$STATE" ]; then
+        . "$STATE"
+        SRC=state
+    else
+        return 0                             # nothing to enforce yet
+    fi
+    [ -n "$IP" ] && [ -n "$GW" ] && [ -n "$DEV" ] || return 0
+
+    # 2. Enforce link, address, default route
+    ip link show "$DEV" 2>/dev/null | grep -q "state UP" || {
+        ip link set "$DEV" up 2>/dev/null && log "link $DEV brought up"
+    }
+    if ! ip -4 addr show dev "$DEV" 2>/dev/null | awk '/inet /{print $2}' | grep -qx "$IP/$PREFIX"; then
+        ip addr add "$IP/$PREFIX" dev "$DEV" 2>/dev/null &&
+            log "address $IP/$PREFIX re-added on $DEV (source: $SRC)"
+    fi
+    if ! ip -4 route show default 2>/dev/null | grep -q "via $GW"; then
+        ip route add default via "$GW" dev "$DEV" 2>/dev/null &&
+            log "default route via $GW re-added on $DEV"
+    fi
+
+    # 3. DNS never left empty (dhcpcd writes it; if it died before writing, the
+    #    node has an address and no resolution — same symptom, different cause)
+    grep -q '^nameserver' /etc/resolv.conf 2>/dev/null || {
+        for ns in $FALLBACK_DNS; do echo "nameserver $ns"; done > /etc/resolv.conf &&
+            log "resolv.conf had no nameserver — wrote $FALLBACK_DNS"
+    }
+
+    save_state
+    pin_dhcpcd
+}
+
+while true; do
+    cycle
+    sleep "$INTERVAL"
+done

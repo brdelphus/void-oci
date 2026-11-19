@@ -356,6 +356,15 @@ install -m 644 "$VOID_OCI_DIR/files/rsyslog.conf" "$ROOTFS/etc/rsyslog.conf"
 # (Primeiro fix usava `ignore`, keyword inexistente — sem efeito; corrigido.)
 install -m 644 "$VOID_OCI_DIR/files/dhcpcd.conf" "$ROOTFS/etc/dhcpcd.conf"
 
+# netguard — runit service that repairs the address and the default route.
+# The image cannot ship a static profile (the private IP belongs to the VNIC,
+# not to the image), so netguard reads it from the metadata service at runtime,
+# re-adds whatever dhcpcd drops, and pins the static profile for the next boot.
+# See files/netguard for the failure mode it covers (24h lease, failed renewal).
+mkdir -p "$ROOTFS/etc/sv/netguard/log" "$ROOTFS/var/lib/netguard"
+install -m 755 "$VOID_OCI_DIR/files/netguard"     "$ROOTFS/etc/sv/netguard/run"
+install -m 755 "$VOID_OCI_DIR/files/netguard-log" "$ROOTFS/etc/sv/netguard/log/run"
+
 # cloud-init config — inject datasource for target cloud
 mkdir -p "$ROOTFS/etc/cloud"
 sed "s|@@DATASOURCE@@|$DATASOURCE|g" "$VOID_OCI_DIR/files/cloud.cfg" \
@@ -424,6 +433,12 @@ done
 rm -f "$ROOTFS/etc/init.d/sshd"
 mkdir -p "$ROOTFS/etc/runit/runsvdir/default"
 ln -sf /etc/sv/sshd "$ROOTFS/etc/runit/runsvdir/default/sshd"
+
+# netguard — also runit-supervised, for the same reason sshd is: it must be
+# respawned forever, and it must not depend on OpenRC's bookkeeping. It has no
+# ordering requirement (it just re-adds what is missing every 20s), so starting
+# it in parallel with the openrc driver is correct.
+ln -sf /etc/sv/netguard "$ROOTFS/etc/runit/runsvdir/default/netguard"
 
 # default: rsyslog
 ln -sf "/etc/init.d/rsyslogd" "$ROOTFS/etc/runlevels/default/rsyslogd" 2>/dev/null || true
