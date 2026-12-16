@@ -170,10 +170,10 @@ xchroot "xbps-install -Syu"
 COMMON_PKGS="base-minimal dracut openssh dhcpcd iproute2 grub python3 python3-pip python3-setuptools libcap-devel meson ninja pkg-config gcc make git curl wget ca-certificates e2fsprogs parted chrony kbd logrotate rsyslog cloud-guest-utils wireguard-tools"
 
 if [ "$ARCH" = "x86_64" ]; then
-    # Pin the 7.x kernel series (linux7.2); linux6.6 (LTS) kept as GRUB fallback.
-    ARCH_PKGS="linux7.2 linux6.6 linux-firmware-amd linux-firmware-intel grub-x86_64-efi"
+    # Current 7.x kernel series; linux6.6 (LTS) kept as GRUB fallback.
+    ARCH_PKGS="linux7.3 linux6.6 linux-firmware-amd linux-firmware-intel grub-x86_64-efi"
 else
-    ARCH_PKGS="linux7.2 linux6.6 grub-arm64-efi"
+    ARCH_PKGS="linux7.3 linux6.6 grub-arm64-efi"
 fi
 
 echo "==> Installing packages"
@@ -182,6 +182,14 @@ echo "==> Installing packages"
 if ! xchroot "xbps-install -y $COMMON_PKGS $ARCH_PKGS" 2>&1; then
     echo "WARNING: xbps-install returned an error (package already installed or repo issue) — check output above"
 fi
+# A missing package name aborts the whole transaction while xbps still exits quietly
+# enough to keep going — verify every requested package really landed.
+for pkg in $COMMON_PKGS $ARCH_PKGS; do
+    if ! xchroot "xbps-query -p pkgver $pkg" >/dev/null 2>&1; then
+        echo "FATAL: package '$pkg' is not installed in the rootfs — aborting build" >&2
+        exit 1
+    fi
+done
 xchroot "xbps-remove -yoO" || true
 xchroot "vkpurge rm all" 2>/dev/null || true
 

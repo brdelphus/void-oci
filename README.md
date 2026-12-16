@@ -242,8 +242,8 @@ replaces that file with the image's `/opt/k3s`, so any local pin is silently und
 | Component | Detail |
 |---|---|
 | Base | Void Linux ROOTFS 20250202 |
-| Kernel (x86_64) | `linux7.2` (pinned 7.x series) + `linux6.6` LTS as GRUB fallback |
-| Kernel (aarch64) | `linux7.2` (pinned 7.x series) + `linux6.6` LTS as GRUB fallback |
+| Kernel (x86_64) | `linux7.3` (current 7.x series) + `linux6.6` LTS as GRUB fallback |
+| Kernel (aarch64) | `linux7.3` (current 7.x series) + `linux6.6` LTS as GRUB fallback |
 | Bootloader | GRUB EFI (removable) |
 | Init | runit (PID 1) → OpenRC (services) |
 | Network | dhcpcd on eth0 |
