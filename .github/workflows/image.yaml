@@ -72,11 +72,26 @@ jobs:
         if: steps.select.outputs.skip != 'true'
         run: |
           sudo apt-get update
+          # qemu-user-static is deliberately NOT installed: Ubuntu 24.04 ships
+          # QEMU 8.2.2, whose user-mode emulation makes libarchive fail to
+          # extract an absolute symlink (EPERM on ./etc/mtab while xbps unpacks
+          # base-files inside the aarch64 chroot). A current static QEMU is
+          # installed in the next step instead.
           sudo apt-get install -y --no-install-recommends \
-            qemu-utils qemu-user-static parted dosfstools e2fsprogs util-linux \
+            qemu-utils parted dosfstools e2fsprogs util-linux \
             xz-utils zstd curl ca-certificates git meson ninja-build
           qemu-img --version | head -1
           qemu-nbd --version
+
+      - name: Install static qemu-aarch64
+        if: steps.select.outputs.skip != 'true' && matrix.arch == 'aarch64'
+        run: |
+          docker pull -q docker.io/tonistiigi/binfmt:latest
+          docker create --name qemu-src docker.io/tonistiigi/binfmt:latest >/dev/null
+          docker cp qemu-src:/usr/bin/qemu-aarch64 /tmp/qemu-aarch64
+          docker rm -f qemu-src >/dev/null
+          sudo install -o root -g root -m 0755 /tmp/qemu-aarch64 /usr/bin/qemu-aarch64-static
+          /usr/bin/qemu-aarch64-static --version | head -1
 
       - name: Build image
         if: steps.select.outputs.skip != 'true'

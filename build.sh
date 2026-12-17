@@ -175,11 +175,12 @@ else
 fi
 
 echo "==> Updating xbps"
-# /etc/mtab in the Void rootfs is a symlink to /proc/self/mounts. Inside the chroot that resolves
-# into the bind-mounted host /proc, so xbps cannot replace the entry while upgrading base-files:
+# /etc/mtab in the Void rootfs is a symlink to /proc/self/mounts; inside the chroot it lands on the
+# bind-mounted host /proc. Extracting base-files then depends on how the emulator/kernel handles an
+# absolute symlink, and it has failed with EPERM (Ubuntu's QEMU 8.2 user-mode on GitHub runners):
 #   ERROR: base-files-0.146_1: [unpack] failed to extract file `./etc/mtab': Operation not permitted
-# (seen on GitHub-hosted runners). Use a real file for the chroot phase and restore the symlink
-# when sealing, so the shipped image is unchanged.
+# Use a real file for the chroot phase and restore the symlink when sealing, so the shipped image is
+# unchanged.
 rm -f "$ROOTFS/etc/mtab"
 touch "$ROOTFS/etc/mtab"
 xchroot "xbps-install -Syu xbps"
