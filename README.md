@@ -129,6 +129,26 @@ Output images are ~2GB. Build takes 15–25 min per arch (dominated by package
 download + OpenRC compile). The rootfs tarballs are cached locally after the
 first download.
 
+### Building in CI
+
+`.github/workflows/image.yaml` builds both architectures on `ubuntu-24.04` in a
+matrix, so nothing has to compile on a workstation:
+
+```sh
+gh workflow run image.yaml -R brdelphus/void-oci \
+  -f arch=all -f cloud=oracle -f hermes_ref=v1.0.6
+```
+
+The runner frees disk space, installs `qemu-utils qemu-user-static parted
+dosfstools meson ninja`, runs `build.sh` as root and publishes
+`void-<cloud>-<arch>.qcow2.zst` plus the `.sha256` (with `qemu-img info`) as
+artifacts for 14 days; the build log is uploaded even when the job fails. A push
+of a `v*` tag runs the same build with `arch=all`, `cloud=oracle`.
+
+The images in OCI object storage are **not** published by CI — that stays a
+manual step (`scripts/publish-oci.sh`), because it needs credentials for both
+tenancies.
+
 ## Local QEMU testing
 
 The images use GRUB-EFI (GPT disk, no BIOS boot partition). SeaBIOS cannot boot
@@ -231,10 +251,15 @@ replaces that file with the image's `/opt/k3s`, so any local pin is silently und
 
 ### Verified
 
+Newest build first. Anything not re-measured on that build is written as such — a row never inherits a green
+check from an older image.
+
 | Arch | Kernel | k3s | containerd | Where / when |
 |---|---|---|---|---|
-| aarch64 | 7.2.15_1 | v1.37.2+k3s1 | 2.3.7-k3s1 | Ready in QEMU (`-M virt`, emulated, ~2 min to the prompt) — build 2026-11-04: sshd under runit, `/etc/init.d/sshd` absent, k3s node Ready |
+| x86_64 | 7.3.9_1 | v1.37.3+k3s1 | 2.3.7-k3s1 | Ready in QEMU (KVM, OVMF, cloud-init disabled), build 2026-12-16: `hermes --version` → v1.0.6 `Install method: git` (`bfc3c81caa28`), sshd under runit (`/etc/init.d/sshd` absent), node `Ready` after `curl -sfL https://get.k3s.io \| sudo sh` |
+| aarch64 | 7.3.9_1 | *(not re-tested on this build)* | *(not re-tested)* | Boots in QEMU (`-M virt`, emulated), build 2026-12-16: hostname `void-oci`, `hermes --version` → v1.0.6 `Install method: git`, sshd in `/etc/runit/runsvdir/default`, `/home/void` fully owned by uid 1000. k3s was not reinstalled on this build |
 | aarch64 | 7.2.15_1 | v1.37.1+k3s1 | 2.3.4-k3s1 | 4-node production cluster `k3s-v3` (OCI A1 Flex, sa-saopaulo-1) — 2026-11-04 |
+| aarch64 | 7.2.15_1 | v1.37.2+k3s1 | 2.3.7-k3s1 | Ready in QEMU (`-M virt`, emulated, ~2 min to the prompt) — build 2026-11-04: sshd under runit, `/etc/init.d/sshd` absent, k3s node Ready |
 | x86_64 | 7.2.15_1 | v1.37.2+k3s1 | 2.3.7-k3s1 | Ready in QEMU (KVM, OVMF, cloud-init disabled) — image build of 2026-11-04: kernel 7.2.15_1 booted, sshd supervised by runit (pid alive, `/etc/init.d/sshd` absent), k3s node Ready |
 
 ## What gets built
