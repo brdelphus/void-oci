@@ -44,7 +44,7 @@ jobs:
       matrix:
         arch: [x86_64, aarch64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Select arch
         id: select
@@ -103,7 +103,7 @@ jobs:
 
       - name: Upload image
         if: steps.select.outputs.skip != 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: void-oci-${{ matrix.arch }}-${{ github.sha }}
           path: |
@@ -116,7 +116,7 @@ jobs:
       - name: Upload build log
         # Always: the log is what tells us why a build died.
         if: always() && steps.select.outputs.skip != 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-log-${{ matrix.arch }}-${{ github.sha }}
           path: build-*.log
