@@ -250,6 +250,7 @@ replaces that file with the image's `/opt/k3s`, so any local pin is silently und
 | Cloud init | cloud-init 26.1, Oracle datasource |
 | OCI agent | oracle-cloud-agent 1.59.0-12 *(oracle builds only)* |
 | Default user | `void` (UID 1000, wheel) |
+| Hermes Agent | git checkout of upstream `v1.0.6` at `/home/void/.hermes/hermes-agent` (keeps `.git`, so `Install method: git` and `hermes update` works in the VM), venv built by `uv sync --frozen --no-dev` from the repo's `uv.lock`, symlinked at `/usr/local/bin/hermes`. No extras baked in (`hermes pm install --extra <name>` on demand) |
 | Passwords | `void` / `root` → `voidlinux` (change on first login) |
 | SSH | cloud-init injects SSH key on first boot via OCI IMDS (bootcmd fallback + Oracle datasource); password auth always available as fallback (`sshd_config.d/00-void-oci.conf`); sshd runs under **runit** (`/etc/runit/runsvdir/default/sshd`), not the OpenRC script |
 

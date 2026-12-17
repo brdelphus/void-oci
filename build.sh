@@ -25,6 +25,8 @@ CLOUDINIT_TAG="26.1"
 ROOTFS="$(mktemp -d /tmp/void-oci-rootfs.XXXXXX)"
 OCI_BUCKET="${OCI_BUCKET:-void-images}"
 VOID_PACKAGES="${VOID_PACKAGES:-/usr/src/void-packages}"
+HERMES_REF="${HERMES_REF:-v1.0.6}"
+HERMES_TREE="/home/void/.hermes/hermes-agent"
 
 # ─── Validation ───────────────────────────────────────────────────────────────
 [ "$(id -u)" -eq 0 ] || { echo "ERROR: must run as root"; exit 1; }
@@ -58,16 +60,21 @@ fi
 NBD=""
 cleanup() {
     echo "--- cleanup ---"
-    umount "$ROOTFS/boot/efi"    2>/dev/null || true
-    umount "$ROOTFS/openrc-src"  2>/dev/null || true
-    umount "$ROOTFS/proc"        2>/dev/null || true
-    umount "$ROOTFS/sys"         2>/dev/null || true
-    umount "$ROOTFS/dev/pts"     2>/dev/null || true
-    umount "$ROOTFS/dev"         2>/dev/null || true
-    umount "$ROOTFS/tmp/oca-repo" 2>/dev/null || true
-    umount "$ROOTFS"             2>/dev/null || true
+    # ROOTFS is empty once Step 14 has unmounted and cleared it; without this
+    # guard the teardown below would run against "/" and unmount the HOST's
+    # /proc, /sys, /dev/pts and /dev (it did — devpts vanished after every run).
+    if [ -n "$ROOTFS" ] && [ -d "$ROOTFS" ]; then
+        umount "$ROOTFS/boot/efi"    2>/dev/null || true
+        umount "$ROOTFS/openrc-src"  2>/dev/null || true
+        umount "$ROOTFS/proc"        2>/dev/null || true
+        umount "$ROOTFS/sys"         2>/dev/null || true
+        umount "$ROOTFS/dev/pts"     2>/dev/null || true
+        umount "$ROOTFS/dev"         2>/dev/null || true
+        umount "$ROOTFS/tmp/oca-repo" 2>/dev/null || true
+        umount "$ROOTFS"             2>/dev/null || true
+    fi
     [ -n "$NBD" ] && qemu-nbd --disconnect "$NBD" 2>/dev/null || true
-    rmdir "$ROOTFS" 2>/dev/null || true
+    [ -n "$ROOTFS" ] && rmdir "$ROOTFS" 2>/dev/null || true
     rm -rf "$LOCKFILE" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -142,6 +149,11 @@ mount --bind /proc   "$ROOTFS/proc"
 mount --bind /sys    "$ROOTFS/sys"
 mount --bind /dev    "$ROOTFS/dev"
 mount --bind /dev/pts "$ROOTFS/dev/pts"
+# NOTE: this is a bind of the host's devpts, so it cannot be unmounted while the
+# host has any pty open (umount returns EBUSY — the pty slave is a file on that
+# filesystem). Step 14 therefore falls back to `umount -l`; without it the build
+# died at the very last line (`/dev/pts: target is busy` -> exit 32) after the
+# whole chroot work was already done.
 
 if [ "$ARCH" = "aarch64" ]; then
     xchroot() { chroot "$ROOTFS" /usr/bin/qemu-aarch64-static /bin/sh -c "$*"; }
@@ -167,7 +179,7 @@ xchroot "xbps-install -Syu xbps"
 xchroot "xbps-install -Syu"
 
 # ─── Step 6: Package installation ─────────────────────────────────────────────
-COMMON_PKGS="base-minimal dracut openssh dhcpcd iproute2 grub python3 python3-pip python3-setuptools libcap-devel meson ninja pkg-config gcc make git curl wget ca-certificates e2fsprogs parted chrony kbd logrotate rsyslog cloud-guest-utils wireguard-tools"
+COMMON_PKGS="base-minimal dracut openssh dhcpcd iproute2 grub python3 python3-pip python3-setuptools python3-devel libffi-devel uv libcap-devel meson ninja pkg-config gcc make git curl wget ca-certificates e2fsprogs parted chrony kbd logrotate rsyslog cloud-guest-utils wireguard-tools"
 
 if [ "$ARCH" = "x86_64" ]; then
     # Current 7.x kernel series; linux6.6 (LTS) kept as GRUB fallback.
@@ -476,6 +488,31 @@ ln -sf /etc/sv/openrc "$ROOTFS/etc/runit/runsvdir/default/openrc"
 # Remove unused agetty virtual consoles (no physical terminals in a cloud VM)
 rm -f "$ROOTFS/etc/runit/runsvdir/default/agetty-tty"*
 
+# ─── Step 12b: Hermes Agent (git install) ─────────────────────────────────────
+# Installed from the upstream git repository, not a release tarball: the tree
+# keeps its .git, so the CLI reports `Install method: git` and `hermes update`
+# (pull + uv sync) works inside the VM as the void user.
+#
+# The checkout lives under the user's HERMES_HOME, mirroring the workstation
+# layout, and the venv sits inside it because the editable link and the shebang
+# lines are absolute paths. uv (from xbps) pins the whole dependency graph to
+# the repo's uv.lock — pip cannot resolve it (the project overrides pillow via
+# [tool.uv] override-dependencies). No extras are baked in: they are opt-in
+# backends the VM can install on demand with `hermes pm install --extra <name>`.
+echo "==> Installing Hermes Agent $HERMES_REF from git"
+xchroot "mkdir -p /home/void/.hermes"
+xchroot "git clone --depth 1 --branch $HERMES_REF https://github.com/NousResearch/hermes-agent.git $HERMES_TREE"
+xchroot "cd $HERMES_TREE && HOME=/home/void UV_CACHE_DIR=/tmp/uv-cache uv sync --frozen --no-dev --python /usr/bin/python3"
+xchroot "rm -rf /tmp/uv-cache /root/.cache/uv"
+xchroot "ln -sf $HERMES_TREE/.venv/bin/hermes /usr/local/bin/hermes"
+echo -n "    hermes --version: "
+xchroot "HOME=/home/void /usr/local/bin/hermes --version" || echo "WARN: hermes --version failed (continuing)"
+# The version check above runs as root and writes __pycache__ next to the venv
+# sources. Re-run the chown after it: with root-owned entries left behind,
+# `hermes update` inside the VM refuses to touch the checkout ("... owned by
+# uid 0, not the current uid 1000").
+chown -R 1000:1000 "$ROOTFS/home/void/.hermes"
+
 # ─── Step 13: Image sealing ───────────────────────────────────────────────────
 echo "==> Sealing image"
 echo "" > "$ROOTFS/etc/machine-id"
@@ -489,13 +526,15 @@ rm -f  "$ROOTFS/etc/resolv.conf"
 echo "==> Syncing"
 sync
 
-umount "$ROOTFS/dev/pts"
-umount "$ROOTFS/dev"
-umount "$ROOTFS/sys"
-umount "$ROOTFS/proc"
-umount "$ROOTFS/boot/efi"
-umount "$ROOTFS"
-rmdir "$ROOTFS"
+# devpts is a bind of the host's: it can be EBUSY, and it is already gone when
+# the host unmounted its own /dev/pts. Neither case is a build failure.
+umount "$ROOTFS/dev/pts" 2>/dev/null || umount -l "$ROOTFS/dev/pts" 2>/dev/null || true
+umount "$ROOTFS/dev"     2>/dev/null || umount -l "$ROOTFS/dev"     2>/dev/null || true
+umount "$ROOTFS/sys"     2>/dev/null || umount -l "$ROOTFS/sys"     2>/dev/null || true
+umount "$ROOTFS/proc"    2>/dev/null || umount -l "$ROOTFS/proc"    2>/dev/null || true
+umount "$ROOTFS/boot/efi" 2>/dev/null || umount -l "$ROOTFS/boot/efi" 2>/dev/null || true
+umount "$ROOTFS"         2>/dev/null || umount -l "$ROOTFS"         2>/dev/null || true
+rmdir "$ROOTFS" 2>/dev/null || true
 ROOTFS=""
 
 qemu-nbd --disconnect "$NBD"
