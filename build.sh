@@ -378,10 +378,11 @@ install -m 755 "$VOID_OCI_DIR/files/rsyslogd"     "$ROOTFS/etc/init.d/rsyslogd"
 install -m 644 "$VOID_OCI_DIR/files/chrony.conf"  "$ROOTFS/etc/chrony.conf"
 install -m 644 "$VOID_OCI_DIR/files/rsyslog.conf" "$ROOTFS/etc/rsyslog.conf"
 
-# Config do dhcpcd (22/ago/2026): `nooption classless_static_routes` — o DHCP
-# do OCI entrega rotas via opção 121 SEM a default; remover a 121 da mensagem
-# faz o dhcpcd usar a opção router (opção 3) → rota default nativa do DHCP.
-# (Primeiro fix usava `ignore`, keyword inexistente — sem efeito; corrigido.)
+# dhcpcd config: `nooption classless_static_routes` — the OCI DHCP server hands
+# out routes through option 121 without a default route; dropping option 121 from
+# the message makes dhcpcd fall back to the router option (option 3), which is the
+# DHCP-native default route. (A first attempt used `ignore`, a keyword that does
+# not exist and had no effect.)
 install -m 644 "$VOID_OCI_DIR/files/dhcpcd.conf" "$ROOTFS/etc/dhcpcd.conf"
 
 # netguard — runit service that repairs the address and the default route.
