@@ -129,25 +129,17 @@ Output images are ~2GB. Build takes 15–25 min per arch (dominated by package
 download + OpenRC compile). The rootfs tarballs are cached locally after the
 first download.
 
-### Building in CI
+## Publishing to OCI
 
-`.github/workflows/image.yaml` builds both architectures on `ubuntu-24.04` in a
-matrix, so nothing has to compile on a workstation:
+Images are built locally (no CI) and published with `scripts/publish-oci.sh`,
+which takes the OCI CLI profile names as arguments (one or more):
 
 ```sh
-gh workflow run image.yaml -R brdelphus/void-oci \
-  -f arch=all -f cloud=oracle -f hermes_ref=v1.0.6
+SUPPRESS_LABEL_WARNING=True ./scripts/publish-oci.sh all PROFILE[,PROFILE...]
 ```
 
-The runner frees disk space, installs `qemu-utils qemu-user-static parted
-dosfstools meson ninja`, runs `build.sh` as root and publishes
-`void-<cloud>-<arch>.qcow2.zst` plus the `.sha256` (with `qemu-img info`) as
-artifacts for 14 days; the build log is uploaded even when the job fails. A push
-of a `v*` tag runs the same build with `arch=all`, `cloud=oracle`.
-
-The images in OCI object storage are **not** published by CI — that stays a
-manual step (`scripts/publish-oci.sh`), because it needs credentials for both
-tenancies.
+Rebuilding on the same date produces the same display name, so the previous
+image of that day has to be deleted before importing.
 
 ## Local QEMU testing
 
