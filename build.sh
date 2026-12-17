@@ -175,6 +175,13 @@ else
 fi
 
 echo "==> Updating xbps"
+# /etc/mtab in the Void rootfs is a symlink to /proc/self/mounts. Inside the chroot that resolves
+# into the bind-mounted host /proc, so xbps cannot replace the entry while upgrading base-files:
+#   ERROR: base-files-0.146_1: [unpack] failed to extract file `./etc/mtab': Operation not permitted
+# (seen on GitHub-hosted runners). Use a real file for the chroot phase and restore the symlink
+# when sealing, so the shipped image is unchanged.
+rm -f "$ROOTFS/etc/mtab"
+touch "$ROOTFS/etc/mtab"
 xchroot "xbps-install -Syu xbps"
 xchroot "xbps-install -Syu"
 
@@ -520,6 +527,9 @@ rm -f "$ROOTFS/etc/ssh/ssh_host_"*
 rm -rf "$ROOTFS/var/cache/xbps/"*
 rm -rf "$ROOTFS/var/log/"*
 rm -f  "$ROOTFS/etc/resolv.conf"
+# back to the Void default: /etc/mtab is a symlink to /proc/self/mounts (Step 5 turned it into a real
+# file so xbps could upgrade base-files inside the chroot)
+ln -sfn /proc/self/mounts "$ROOTFS/etc/mtab"
 [ "$ARCH" = "aarch64" ] && rm -f "$ROOTFS/usr/bin/qemu-aarch64-static"
 
 # ─── Step 14: Sync and unmount ────────────────────────────────────────────────
